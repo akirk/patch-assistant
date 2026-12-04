@@ -18,5 +18,7 @@ Install and activate `AI Assistant` first. This plugin is recommended for WordPr
 Playground or trusted local development environments, not ordinary production
 sites.
 
-Pull requests automatically include a Playground link that uses the generated
-`dist/<branch>` build for testing that change.
+Pull requests automatically include Playground links that install the exact PR
+commit, including contributions from forks. AI Assistant stays on its stable
+`dist/main` build. Only pushes to `main` produce a distribution branch; PR link
+generation reads blueprint JSON without checking out or running PR code.
