@@ -1,6 +1,8 @@
 <?php
 namespace AI_Assistant;
 
+require_once __DIR__ . "/class-patch-archive.php";
+
 if (!defined('ABSPATH') && !defined('AI_ASSISTANT_FILE_TOOLS_ENDPOINT')) {
     exit;
 }
@@ -24,9 +26,9 @@ class Git_Tracker {
      *
      * @param string $work_tree The root directory to track (e.g., plugin or theme directory)
      */
-    public function __construct(string $work_tree) {
+    public function __construct(string $work_tree, ?string $git_dir = null) {
         $this->work_tree = rtrim($work_tree, '/');
-        $this->git_dir = $this->work_tree . '/.git';
+        $this->git_dir = $git_dir ?? $this->work_tree . '/.git';
         $this->existing_git = is_dir($this->git_dir);
     }
 
@@ -1262,6 +1264,7 @@ class Git_Tracker {
         }
 
         $this->remap_checkout_state($sha_map);
+        (new Patch_Archive())->save($this);
 
         return [
             'success' => true,
@@ -1396,6 +1399,7 @@ class Git_Tracker {
         file_put_contents($this->git_dir . '/HEAD', "ref: refs/heads/ai-changes\n");
 
         $this->remap_checkout_state(array_filter($sha_map, 'is_string'));
+        (new Patch_Archive())->save($this);
 
         return [
             'success' => true,
@@ -1629,6 +1633,7 @@ class Git_Tracker {
             }
         }
 
+        (new Patch_Archive())->save($this);
         return [
             'success' => empty($errors),
             'checked_out' => $checked_out,
@@ -2128,6 +2133,34 @@ class Git_Tracker {
         if ($checked_out_sha !== null) {
             $this->clear_checkout_state();
         }
+        (new Patch_Archive())->save($this);
+    }
+
+    /**
+     * Export committed state independently of the working directory. Reverted or
+     * externally replaced files must never become the archived expected state.
+     */
+    public function export_patch_state(): array {
+        $commits = $this->get_recent_commits(PHP_INT_MAX);
+        if (!$commits) {
+            return [];
+        }
+        $head = $commits[0];
+        $files = $this->get_tree_files($head['tree'], '');
+        $entries = $this->read_index();
+        $paths = array_unique(array_merge(array_keys($entries), $this->get_created_files(), array_keys($files)));
+        $hashes = [];
+        $diffs = [];
+        foreach ($paths as $path) {
+            $original = isset($entries[$path]) ? $this->read_blob($entries[$path]['sha']) : null;
+            $current = isset($files[$path]) ? $this->read_blob($files[$path]) : null;
+            $hashes[$path] = $current === null ? null : hash('sha256', $current);
+            if ($original !== $current) {
+                $type = $original === null ? 'created' : ($current === null ? 'deleted' : 'modified');
+                $diffs[] = $this->format_diff($path, $original ?? '', $current ?? '', $type);
+            }
+        }
+        return ['commits' => $commits, 'files' => $hashes, 'diff' => implode("\n", $diffs)];
     }
 
     /**
@@ -2674,94 +2707,69 @@ class Git_Tracker {
 
     private function format_diff(string $path, string $original, string $current, string $type): string {
         $lines = ["diff --git a/{$path} b/{$path}"];
-
         if ($type === 'created') {
-            $lines[] = "new file mode 100644";
-            $lines[] = "--- /dev/null";
-            $lines[] = "+++ b/{$path}";
-            $current_lines = explode("\n", $current);
-            $lines[] = "@@ -0,0 +1," . count($current_lines) . " @@";
-            foreach ($current_lines as $l) {
-                $lines[] = '+' . $l;
-            }
+            $lines[] = 'new file mode 100644';
         } elseif ($type === 'deleted') {
-            $lines[] = "deleted file mode 100644";
-            $lines[] = "--- a/{$path}";
-            $lines[] = "+++ /dev/null";
-            $orig_lines = explode("\n", $original);
-            $lines[] = "@@ -1," . count($orig_lines) . " +0,0 @@";
-            foreach ($orig_lines as $l) {
-                $lines[] = '-' . $l;
-            }
-        } else {
-            $lines[] = "--- a/{$path}";
-            $lines[] = "+++ b/{$path}";
-            $lines[] = $this->compute_hunks($original, $current);
+            $lines[] = 'deleted file mode 100644';
         }
-
-        $lines[] = "";
-        return implode("\n", $lines);
+        $lines[] = $type === 'created' ? '--- /dev/null' : "--- a/{$path}";
+        $lines[] = $type === 'deleted' ? '+++ /dev/null' : "+++ b/{$path}";
+        $hunks = $this->compute_hunks($original, $current);
+        if ($hunks !== '') {
+            $lines[] = $hunks;
+        }
+        return implode("\n", $lines) . "\n";
     }
 
     private function compute_hunks(string $original, string $current): string {
-        $old = explode("\n", $original);
-        $new = explode("\n", $current);
-        $diff = $this->lcs_diff($old, $new);
-
-        $hunks = [];
-        $hunk = [];
-        $old_line = 0;
-        $new_line = 0;
-        $hunk_old_start = 0;
-        $hunk_new_start = 0;
-        $context = [];
-
-        foreach ($diff as [$type, $line]) {
+        // Keep terminators while comparing: adding/removing the final newline is
+        // a real change, and an empty file contains zero lines.
+        preg_match_all('/[^\n]*\n|[^\n]+$/', $original, $old);
+        preg_match_all('/[^\n]*\n|[^\n]+$/', $current, $new);
+        $diff = $this->lcs_diff($old[0], $new[0]);
+        $ranges = [];
+        foreach ($diff as $i => [$type, $line]) {
             if ($type === '=') {
-                $old_line++;
-                $new_line++;
-                if (!empty($hunk)) {
-                    $hunk[] = ' ' . $line;
-                    $trailing = 0;
-                    for ($i = count($hunk) - 1; $i >= 0 && $hunk[$i][0] === ' '; $i--) {
-                        $trailing++;
-                    }
-                    if ($trailing >= 3) {
-                        $hunks[] = $this->format_hunk($hunk_old_start, $old_line - $hunk_old_start, $hunk_new_start, $new_line - $hunk_new_start, $hunk);
-                        $hunk = [];
-                    }
-                } else {
-                    $context[] = ' ' . $line;
-                    if (count($context) > 3) {
-                        array_shift($context);
-                    }
-                }
+                continue;
+            }
+            $start = max(0, $i - 3);
+            $end = min(count($diff) - 1, $i + 3);
+            $last = count($ranges) - 1;
+            if ($last >= 0 && $start <= $ranges[$last][1] + 1) {
+                $ranges[$last][1] = $end;
             } else {
-                if (empty($hunk)) {
-                    $hunk_old_start = $old_line - count($context) + 1;
-                    $hunk_new_start = $new_line - count($context) + 1;
-                    $hunk = $context;
-                    $context = [];
-                }
-                if ($type === '-') {
-                    $old_line++;
-                    $hunk[] = '-' . $line;
-                } else {
-                    $new_line++;
-                    $hunk[] = '+' . $line;
-                }
+                $ranges[] = [$start, $end];
             }
         }
-
-        if (!empty($hunk)) {
-            $hunks[] = $this->format_hunk($hunk_old_start, $old_line - $hunk_old_start + 1, $hunk_new_start, $new_line - $hunk_new_start + 1, $hunk);
+        $hunks = [];
+        $old_line = 0;
+        $new_line = 0;
+        $cursor = 0;
+        foreach ($ranges as [$start, $end]) {
+            while ($cursor < $start) {
+                $old_line += $diff[$cursor][0] !== '+' ? 1 : 0;
+                $new_line += $diff[$cursor][0] !== '-' ? 1 : 0;
+                $cursor++;
+            }
+            $old_start = $old_line;
+            $new_start = $new_line;
+            $lines = [];
+            while ($cursor <= $end) {
+                [$type, $line] = $diff[$cursor++];
+                $old_line += $type !== '+' ? 1 : 0;
+                $new_line += $type !== '-' ? 1 : 0;
+                $lines[] = ($type === '=' ? ' ' : $type) . rtrim($line, "\n");
+                if (substr($line, -1) !== "\n") {
+                    $lines[] = '\\ No newline at end of file';
+                }
+            }
+            $old_count = $old_line - $old_start;
+            $new_count = $new_line - $new_start;
+            $os = $old_count ? $old_start + 1 : $old_start;
+            $ns = $new_count ? $new_start + 1 : $new_start;
+            $hunks[] = "@@ -{$os},{$old_count} +{$ns},{$new_count} @@\n" . implode("\n", $lines);
         }
-
         return implode("\n", $hunks);
-    }
-
-    private function format_hunk(int $os, int $oc, int $ns, int $nc, array $lines): string {
-        return "@@ -{$os},{$oc} +{$ns},{$nc} @@\n" . implode("\n", $lines);
     }
 
     private function lcs_diff(array $old, array $new): array {
