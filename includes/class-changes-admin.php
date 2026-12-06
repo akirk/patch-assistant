@@ -13,6 +13,9 @@ class Changes_Admin {
     public function __construct(Git_Tracker_Manager $git_tracker_manager) {
         $this->git_tracker_manager = $git_tracker_manager;
         $this->executor = new Executor(new Tools(), $git_tracker_manager);
+        add_action('admin_action_ai_assistant_download_archive', [$this, 'handle_archive_download']);
+        add_action('admin_notices', [$this, 'archive_notice']);
+        add_filter('upgrader_pre_install', [$this, 'archive_before_update']);
         add_action('admin_menu', [$this, 'add_admin_page']);
         add_action('admin_enqueue_scripts', [$this, 'enqueue_assets']);
         add_action('load-tools_page_ai-changes', [$this, 'add_help_tabs']);
@@ -218,9 +221,92 @@ class Changes_Admin {
                 <?php $this->render_plugins_index($plugins); ?>
             <?php endif; ?>
 
+            <?php $this->render_archive(); ?>
             <?php $this->render_import_section(); ?>
         </div>
         <?php
+    }
+
+    /** Backfill existing Git history before an updater replaces app directories. */
+    public function archive_before_update($response) {
+        $this->archive_before_next_request();
+        return $response;
+    }
+
+    public function archive_before_next_request(): void {
+        $archive = new Patch_Archive();
+        foreach ($this->git_tracker_manager->get_active_trackers() as $tracker) {
+            $archive->save($tracker);
+        }
+    }
+
+    public function archive_notice(): void {
+        if (!current_user_can('manage_options')) {
+            return;
+        }
+        $archive = new Patch_Archive();
+        $roots = [];
+        foreach ($archive->records() as $record) {
+            $roots[$record['root']][] = $archive->status($record);
+        }
+        foreach ($roots as $statuses) {
+            if (!in_array('present', $statuses, true) &&
+                (in_array('history_missing', $statuses, true) || in_array('files_changed', $statuses, true))) {
+                echo '<div class="notice notice-warning"><p>';
+                echo esc_html__('Saved AI patches may need review after an app update or external file change.', 'ai-assistant');
+                echo ' <a href="' . esc_url($this->get_all_changes_url() . '#patch-archive') . '">' . esc_html__('Review saved patches', 'ai-assistant') . '</a></p></div>';
+                break;
+            }
+        }
+    }
+
+    private function render_archive(): void {
+        $this->archive_before_next_request();
+        $archive = new Patch_Archive();
+        $records = $archive->records();
+        if (!$records) {
+            return;
+        }
+        $labels = [
+            'present' => __('Files match saved patch', 'ai-assistant'),
+            'app_missing' => __('App directory missing', 'ai-assistant'),
+            'history_missing' => __('AI Git history missing — review for reapplication', 'ai-assistant'),
+            'other_history' => __('Earlier or different history — retained for reference', 'ai-assistant'),
+            'files_changed' => __('Files differ — review update, manual changes, or checkout', 'ai-assistant'),
+        ];
+        echo '<h2 id="patch-archive">' . esc_html__('Saved patches', 'ai-assistant') . '</h2>';
+        echo '<p>' . esc_html__('These patches and their original intentions survive replacement of app directories. Review them with AI against the updated app before reapplying.', 'ai-assistant') . '</p>';
+        echo '<table class="widefat striped"><thead><tr><th>' . esc_html__('App / intent', 'ai-assistant') . '</th><th>' . esc_html__('Status', 'ai-assistant') . '</th><th>' . esc_html__('Patch', 'ai-assistant') . '</th></tr></thead><tbody>';
+        foreach ($records as $record) {
+            $url = wp_nonce_url(admin_url('admin.php?action=ai_assistant_download_archive&id=' . $record['id']), 'download_archive_' . $record['id']);
+            echo '<tr><td>' . esc_html($record['root']) . ' <code>' . esc_html(substr($record['head'], 0, 7)) . '</code><ul>';
+            foreach ($record['commits'] as $commit) {
+                echo '<li>' . esc_html($commit['message']);
+                if (!empty($commit['conversation_id'])) {
+                    echo ' (' . esc_html(sprintf(__('Conversation %d', 'ai-assistant'), $commit['conversation_id'])) . ')';
+                }
+                echo '</li>';
+            }
+            echo '</ul></td><td>' . esc_html($labels[$archive->status($record)]) . '</td><td><a href="' . esc_url($url) . '">' . esc_html__('Download .diff', 'ai-assistant') . '</a></td></tr>';
+        }
+        echo '</tbody></table>';
+    }
+
+    public function handle_archive_download(): void {
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html__('Unauthorized', 'ai-assistant'));
+        }
+        $id = isset($_GET['id']) ? sanitize_text_field(wp_unslash($_GET['id'])) : '';
+        check_admin_referer('download_archive_' . $id);
+        $record = (new Patch_Archive())->get($id);
+        if ($record === null) {
+            wp_die(esc_html__('Saved patch not found.', 'ai-assistant'));
+        }
+        nocache_headers();
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Content-Disposition: attachment; filename="patch-' . substr($record['id'], 0, 12) . '.diff"');
+        echo $record['diff']; // Authenticated, plain-text patch download.
+        exit;
     }
 
     private function get_requested_plugin_path(): string {
