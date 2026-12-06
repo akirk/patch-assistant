@@ -26,9 +26,9 @@ class Git_Tracker {
      *
      * @param string $work_tree The root directory to track (e.g., plugin or theme directory)
      */
-    public function __construct(string $work_tree) {
+    public function __construct(string $work_tree, ?string $git_dir = null) {
         $this->work_tree = rtrim($work_tree, '/');
-        $this->git_dir = $this->work_tree . '/.git';
+        $this->git_dir = $git_dir ?? $this->work_tree . '/.git';
         $this->existing_git = is_dir($this->git_dir);
     }
 
@@ -1264,6 +1264,7 @@ class Git_Tracker {
         }
 
         $this->remap_checkout_state($sha_map);
+        (new Patch_Archive())->save($this);
 
         return [
             'success' => true,
@@ -1398,6 +1399,7 @@ class Git_Tracker {
         file_put_contents($this->git_dir . '/HEAD', "ref: refs/heads/ai-changes\n");
 
         $this->remap_checkout_state(array_filter($sha_map, 'is_string'));
+        (new Patch_Archive())->save($this);
 
         return [
             'success' => true,
@@ -1631,6 +1633,7 @@ class Git_Tracker {
             }
         }
 
+        (new Patch_Archive())->save($this);
         return [
             'success' => empty($errors),
             'checked_out' => $checked_out,

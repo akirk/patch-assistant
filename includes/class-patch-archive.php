@@ -1,10 +1,7 @@
 <?php
 namespace AI_Assistant;
 
-/**
- * Durable, append-only patch journal shared by WordPress and the standalone
- * file endpoint. No database or WordPress bootstrap is required.
- */
+/** Git backups shared by WordPress and the standalone file endpoint. */
 class Patch_Archive {
     private const PREFIX = '<?php exit; /*';
     private string $directory;
@@ -13,7 +10,7 @@ class Patch_Archive {
         $this->directory = $directory ?? WP_CONTENT_DIR . '/uploads/patch-assistant-archive';
     }
 
-    /** Keep each history generation: an update must never overwrite old intent. */
+    /** One archive per app, with a generation for each independently created .git. */
     public function save(Git_Tracker $tracker): bool {
         if (!$tracker->has_ai_changes()) {
             return true;
@@ -23,85 +20,187 @@ class Patch_Archive {
         if ($relative === null) {
             return true;
         }
-        $head = $tracker->get_recent_commits(1)[0] ?? null;
-        if (!$head) {
-            return false;
-        }
-        $id = hash('sha256', $relative . ':' . $head['sha']);
-        if ($this->get($id) !== null) {
-            return true;
-        }
-        $state = $tracker->export_patch_state();
-        $state['root'] = $relative;
-        $state['saved_at'] = time();
-        $state['id'] = $id;
-        $state['head'] = $head['sha'];
-        // Per-commit diffs retain the individual steps as well as the full patch.
-        foreach ($state['commits'] as &$commit) {
-            $commit['diff'] = $tracker->get_commit_diff($commit['sha']);
-        }
-        unset($commit);
         if (!is_dir($this->directory) && !@mkdir($this->directory, 0700, true) && !is_dir($this->directory)) {
             return $this->failed();
         }
-        $state['diff'] = base64_encode($state['diff']);
-        foreach ($state['commits'] as &$commit) {
-            $commit['diff'] = base64_encode($commit['diff']);
+        // Git objects can contain private code. Deny direct access on Apache/IIS;
+        // nginx/static upload hosts must deny this directory in their config.
+        foreach ([
+            '.htaccess' => "Require all denied\nDeny from all\n",
+            'web.config' => '<configuration><system.webServer><security><authorization><remove users="*" roles="" verbs="" /><add accessType="Deny" users="*" /></authorization></security></system.webServer></configuration>',
+            'index.php' => '<?php exit;',
+        ] as $name => $contents) {
+            if (!file_exists($this->directory . '/' . $name) && file_put_contents($this->directory . '/' . $name, $contents) === false) {
+                return $this->failed();
+            }
         }
-        unset($commit);
-        $json = json_encode($state);
-        if ($json === false) {
+        $id = hash('sha256', $relative);
+        $app = $this->directory . '/' . $id;
+        if (!is_dir($app) && !@mkdir($app, 0700, true) && !is_dir($app)) {
             return $this->failed();
         }
-        // Encode the whole payload: source code in a diff must never execute.
-        $data = self::PREFIX . base64_encode($json) . ' */';
-        $temp = tempnam($this->directory, 'pending-');
-        if ($temp === false) {
+        $lock = fopen($app . '/lock.php', 'c+');
+        if ($lock === false) {
             return $this->failed();
         }
-        $written = file_put_contents($temp, $data, LOCK_EX) === strlen($data);
-        if (!$written || !@rename($temp, $this->directory . '/' . $id . '.php')) {
-            @unlink($temp);
-            return $this->failed();
+        try {
+            if (!flock($lock, LOCK_EX)) {
+                return $this->failed();
+            }
+            $source = $root . '/.git';
+            $marker = $source . '/ai-archive-generation';
+            $generation = is_file($marker) ? trim(file_get_contents($marker)) : '';
+            if (!preg_match('/^[a-f0-9]{32}$/D', $generation)) {
+                $generation = bin2hex(random_bytes(16));
+                if (!$this->write($marker, $generation . "\n")) {
+                    return $this->failed();
+                }
+            }
+            $destination = $app . '/generations/' . $generation;
+            if (!$this->copy_git($source, $destination . '/.git')) {
+                return $this->failed();
+            }
+            $old = $this->read($destination . '/state.php');
+            $state = [
+                'root' => $relative,
+                'generation' => $generation,
+                'head' => $tracker->get_recent_commits(1)[0]['sha'],
+                'saved_at' => $old['saved_at'] ?? time(),
+            ];
+            $data = self::PREFIX . base64_encode(json_encode($state)) . ' */';
+            if (!$this->write($destination . '/state.php', $data) || !$this->write($app . '/current.php', $data)) {
+                return $this->failed();
+            }
+            return true;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
-        return true;
     }
 
     public function get(string $id): ?array {
-        if (!preg_match('/^[a-f0-9]{64}$/D', $id)) {
+        if (!preg_match('/^([a-f0-9]{64})(?:_([a-f0-9]{32}))?$/D', $id, $match)) {
             return null;
         }
-        $file = $this->directory . '/' . $id . '.php';
-        if (!is_file($file)) {
+        $app = $this->directory . '/' . $match[1];
+        if (!is_file($app . '/lock.php')) {
             return null;
         }
-        $data = file_get_contents($file);
-        if (!is_string($data) || strpos($data, self::PREFIX) !== 0 || substr($data, -3) !== ' */') {
+        $lock = fopen($app . '/lock.php', 'r');
+        if ($lock === false) {
             return null;
         }
-        $json = base64_decode(substr($data, strlen(self::PREFIX), -3), true);
-        $record = $json === false ? null : json_decode($json, true);
-        if (!is_array($record) || ($record['id'] ?? '') !== $id) {
-            return null;
+        try {
+            if (!flock($lock, LOCK_SH)) {
+                return null;
+            }
+            $state = $this->read(isset($match[2]) ? $app . '/generations/' . $match[2] . '/state.php' : $app . '/current.php');
+            if ($state === null || !preg_match('/^[a-f0-9]{32}$/D', $state['generation'] ?? '')) {
+                return null;
+            }
+            $root = $this->absolute_root($state['root']);
+            if ($root === null) {
+                return null;
+            }
+            $git = $app . '/generations/' . $state['generation'] . '/.git';
+            $tracker = new Git_Tracker($root, $git);
+            $record = $tracker->export_patch_state();
+            if (!$record) {
+                return null;
+            }
+            $record = array_merge($state, $record, ['id' => $id, 'previous' => []]);
+            foreach (glob($app . '/generations/*/state.php') ?: [] as $file) {
+                $previous = $this->read($file);
+                if ($previous !== null && $previous['generation'] !== $state['generation']) {
+                    $previous['id'] = $match[1] . '_' . $previous['generation'];
+                    $record['previous'][] = $previous;
+                }
+            }
+            return $record;
+        } finally {
+            flock($lock, LOCK_UN);
+            fclose($lock);
         }
-        $record['diff'] = base64_decode($record['diff'], true);
-        foreach ($record['commits'] as &$commit) {
-            $commit['diff'] = base64_decode($commit['diff'], true);
-        }
-        unset($commit);
-        return $record;
     }
 
-    public function records(): array {
+    public function records(?array $roots = null): array {
         $records = [];
-        foreach (glob($this->directory . '/*.php') ?: [] as $file) {
-            $record = $this->get(basename($file, '.php'));
+        $files = $roots === null
+            ? (glob($this->directory . '/*/current.php') ?: [])
+            : array_map(fn($root) => $this->directory . '/' . hash('sha256', $root) . '/current.php', $roots);
+        foreach ($files as $file) {
+            $record = $this->get(basename(dirname($file)));
             if ($record !== null) {
                 $records[] = $record;
             }
         }
-        usort($records, static fn($a, $b) => $b['saved_at'] <=> $a['saved_at']);
         return $records;
+    }
+
+    private function read(string $path): ?array {
+        if (!is_file($path)) {
+            return null;
+        }
+        $data = file_get_contents($path);
+        if (!is_string($data) || strpos($data, self::PREFIX) !== 0 || substr($data, -3) !== ' */') {
+            return null;
+        }
+        $json = base64_decode(substr($data, strlen(self::PREFIX), -3), true);
+        $state = $json === false ? null : json_decode($json, true);
+        return is_array($state) ? $state : null;
+    }
+
+    /** Objects first, refs last; readers hold a shared lock while exporting. */
+    private function copy_git(string $source, string $destination): bool {
+        if (!is_dir($destination) && !@mkdir($destination, 0700, true) && !is_dir($destination)) {
+            return false;
+        }
+        $files = [];
+        $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($source, \FilesystemIterator::SKIP_DOTS));
+        foreach ($iterator as $file) {
+            if ($file->isLink()) {
+                return false;
+            }
+            if ($file->isFile()) {
+                $path = substr($file->getPathname(), strlen($source) + 1);
+                $files[$path] = $file->getPathname();
+            }
+        }
+        uksort($files, static fn($a, $b) => (strpos($a, 'refs/') === 0) <=> (strpos($b, 'refs/') === 0) ?: strcmp($a, $b));
+        foreach ($files as $path => $file) {
+            $target = $destination . '/' . $path;
+            // Objects are content addressed and immutable. Retain old objects
+            // and backup refs even after a history rewrite.
+            if (strpos($path, 'objects/') === 0 && is_file($target)) {
+                continue;
+            }
+            $contents = file_get_contents($file);
+            if ($contents === false || !$this->write($target, $contents)) {
+                return false;
+            }
+        }
+        foreach (['ai-created', 'ai-checkout'] as $path) {
+            if (!isset($files[$path]) && is_file($destination . '/' . $path) && !unlink($destination . '/' . $path)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function write(string $path, string $contents): bool {
+        $parent = dirname($path);
+        if (!is_dir($parent) && !@mkdir($parent, 0700, true) && !is_dir($parent)) {
+            return false;
+        }
+        $temp = tempnam($parent, 'pending-');
+        if ($temp === false) {
+            return false;
+        }
+        if (file_put_contents($temp, $contents) !== strlen($contents) || !rename($temp, $path)) {
+            @unlink($temp);
+            return false;
+        }
+        return true;
     }
 
     /** This detects lost history and drift, not proof of an upstream update. */
@@ -148,7 +247,7 @@ class Patch_Archive {
     }
 
     private function failed(): bool {
-        error_log('Patch Assistant: could not retain patch archive in ' . $this->directory);
+        error_log('Patch Assistant: could not retain Git backup in ' . $this->directory);
         return false;
     }
 }

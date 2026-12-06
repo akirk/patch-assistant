@@ -14,6 +14,7 @@ class Changes_Admin {
         $this->git_tracker_manager = $git_tracker_manager;
         $this->executor = new Executor(new Tools(), $git_tracker_manager);
         add_action('admin_action_ai_assistant_download_archive', [$this, 'handle_archive_download']);
+        add_action('admin_action_ai_assistant_refresh_archive', [$this, 'handle_archive_refresh']);
         add_action('admin_notices', [$this, 'archive_notice']);
         add_filter('upgrader_pre_install', [$this, 'archive_before_update']);
         add_action('admin_menu', [$this, 'add_admin_page']);
@@ -244,10 +245,9 @@ class Changes_Admin {
         if (!current_user_can('manage_options')) {
             return;
         }
-        $archive = new Patch_Archive();
         $roots = [];
-        foreach ($archive->records() as $record) {
-            $roots[$record['root']][] = $archive->status($record);
+        foreach ((new Patch_Archive_Monitor())->cached() as $record) {
+            $roots[$record['root']][] = $record['status'];
         }
         foreach ($roots as $statuses) {
             if (!in_array('present', $statuses, true) &&
@@ -267,7 +267,9 @@ class Changes_Admin {
         if (!$records) {
             return;
         }
+        $cached = (new Patch_Archive_Monitor())->cached();
         $labels = [
+            'not_checked' => __('Not checked yet', 'ai-assistant'),
             'present' => __('Files match saved patch', 'ai-assistant'),
             'app_missing' => __('App directory missing', 'ai-assistant'),
             'history_missing' => __('AI Git history missing — review for reapplication', 'ai-assistant'),
@@ -276,6 +278,8 @@ class Changes_Admin {
         ];
         echo '<h2 id="patch-archive">' . esc_html__('Saved patches', 'ai-assistant') . '</h2>';
         echo '<p>' . esc_html__('These patches and their original intentions survive replacement of app directories. Review them with AI against the updated app before reapplying.', 'ai-assistant') . '</p>';
+        $refresh_url = wp_nonce_url(admin_url('admin.php?action=ai_assistant_refresh_archive'), 'refresh_archive');
+        echo '<p><a class="button" href="' . esc_url($refresh_url) . '">' . esc_html__('Check saved patches now', 'ai-assistant') . '</a></p>';
         echo '<table class="widefat striped"><thead><tr><th>' . esc_html__('App / intent', 'ai-assistant') . '</th><th>' . esc_html__('Status', 'ai-assistant') . '</th><th>' . esc_html__('Patch', 'ai-assistant') . '</th></tr></thead><tbody>';
         foreach ($records as $record) {
             $url = wp_nonce_url(admin_url('admin.php?action=ai_assistant_download_archive&id=' . $record['id']), 'download_archive_' . $record['id']);
@@ -287,9 +291,28 @@ class Changes_Admin {
                 }
                 echo '</li>';
             }
-            echo '</ul></td><td>' . esc_html($labels[$archive->status($record)]) . '</td><td><a href="' . esc_url($url) . '">' . esc_html__('Download .diff', 'ai-assistant') . '</a></td></tr>';
+            echo '</ul>';
+            if ($record['previous']) {
+                echo '<details><summary>' . esc_html__('Previous app histories', 'ai-assistant') . '</summary><ul>';
+                foreach ($record['previous'] as $previous) {
+                    $previous_url = wp_nonce_url(admin_url('admin.php?action=ai_assistant_download_archive&id=' . $previous['id']), 'download_archive_' . $previous['id']);
+                    echo '<li><a href="' . esc_url($previous_url) . '">' . esc_html(substr($previous['head'], 0, 7) . ' — ' . __('Download .diff', 'ai-assistant')) . '</a></li>';
+                }
+                echo '</ul></details>';
+            }
+            echo '</td><td>' . esc_html($labels[$cached[$record['id']]['status'] ?? 'not_checked']) . '</td><td><a href="' . esc_url($url) . '">' . esc_html__('Download .diff', 'ai-assistant') . '</a></td></tr>';
         }
         echo '</tbody></table>';
+    }
+
+    public function handle_archive_refresh(): void {
+        if (!current_user_can('manage_options')) {
+            wp_die(esc_html__('Unauthorized', 'ai-assistant'));
+        }
+        check_admin_referer('refresh_archive');
+        (new Patch_Archive_Monitor())->refresh_all();
+        wp_safe_redirect($this->get_all_changes_url() . '#patch-archive');
+        exit;
     }
 
     public function handle_archive_download(): void {

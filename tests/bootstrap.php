@@ -13,6 +13,7 @@ foreach ([
     '/includes/class-plugin-recovery-admin.php',
     '/includes/class-git-tracker.php',
     '/includes/class-git-tracker-manager.php',
+    '/includes/class-patch-archive-monitor.php',
     '/includes/class-plugin-checkout-badge.php',
     '/includes/class-wp-app-abilities.php',
     '/includes/class-file-abilities.php',

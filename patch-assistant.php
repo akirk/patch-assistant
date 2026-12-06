@@ -32,7 +32,10 @@ spl_autoload_register(function ($class) {
     }
 });
 
+register_deactivation_hook(__FILE__, ['AI_Assistant\\Patch_Archive_Monitor', 'deactivate']);
+
 function patch_assistant_init(): void {
+    (new AI_Assistant\Patch_Archive_Monitor())->register();
     if (!function_exists('ai_assistant')) {
         return;
     }
